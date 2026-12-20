@@ -1,0 +1,31 @@
+name: APEX FX & BTC Sentinel
+
+on:
+  schedule:
+    # Toutes les 15 min, 7j/7 (décalé de 2 min pour attendre la clôture)
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r apex_sentinel/requirements.txt
+
+      - name: Run Sentinel
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC_APEX }}
+          EXEC_TF: "15m"
+          SCAN_BTC_24_7: "true"
+          CORR_THRESHOLD: "0.75"
+          CORR_LOOKBACK: "48"
+        run: python apex_sentinel/sentinel.py
