@@ -5,57 +5,41 @@ import numpy as np
 import yfinance as yf
 import requests
 
-# === LISTE DES ACTIFS SURVEILLÉS ===
-FOREX_MAJORS = [
-    "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X",
-    "USDCAD=X", "AUDUSD=X", "NZDUSD=X",
-]
+# === 5 ACTIFS MAJEURS UNIQUEMENT ===
+ASSETS = {
+    "BTC-USD":  {"name": "BTC/USD",      "24_7": True,  "decimals": 2, "pip_size": 1.0,    "unit": "pts"},
+    "GC=F":     {"name": "OR (XAU/USD)", "24_7": False, "decimals": 2, "pip_size": 0.1,    "unit": "pips"},
+    "CL=F":     {"name": "PETROLE WTI",  "24_7": False, "decimals": 2, "pip_size": 0.01,   "unit": "pips"},
+    "YM=F":     {"name": "WALL ST US30", "24_7": False, "decimals": 2, "pip_size": 1.0,    "unit": "pts"},
+    "EURUSD=X": {"name": "EUR/USD",      "24_7": False, "decimals": 5, "pip_size": 0.0001, "unit": "pips"},
+}
 
-FOREX_CROSSES = [
-    "EURGBP=X", "EURJPY=X", "GBPJPY=X", "AUDJPY=X",
-    "EURAUD=X", "EURCHF=X", "GBPCHF=X", "CADJPY=X",
-    "NZDJPY=X", "AUDCAD=X", "AUDNZD=X", "EURCAD=X",
-    "GBPAUD=X", "GBPCAD=X",
-]
-
-CRYPTO_SYMBOLS = [
-    "BTC-USD",
-]
-
-# === PARAMÈTRES STRATÉGIE & CORRÉLATION ===
-EXEC_TF = os.getenv("EXEC_TF", "15m")
-HTF_TF = "1h"
-
-SESSION_START_GMT = 7
-SESSION_END_GMT = 16
-SCAN_BTC_24_7 = os.getenv("SCAN_BTC_24_7", "true").lower() == "true"
+# === PARAMÈTRES GÉNÉRAUX (H1 / H4) ===
+SESSION_START_GMT = 7    # Ouverture Londres
+SESSION_END_GMT = 20     # Fin de session New York
 
 EMA_FAST = 20
 EMA_SLOW = 50
-VOL_LEN = 20
-VOL_MULT = 1.5
 ATR_LEN = 14
-ATR_MULT = 1.5
+ATR_MULT_SL = 1.5
 RR_RATIO = 2.0
-
-CORR_LOOKBACK = int(os.getenv("CORR_LOOKBACK", "48"))     # 48 bougies 15m = 12h
-CORR_THRESHOLD = float(os.getenv("CORR_THRESHOLD", "0.75"))
+MIN_CANDLE_ATR = 0.7     # Ignore les micro-bougies mortes
 
 NTFY_TOPIC = os.getenv("NTFY_TOPIC")
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
 
 
-def fetch_data(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    df = yf.download(symbol, interval=interval, period=period, progress=False, auto_adjust=False)
-    if df.empty or len(df) < 60:
-        raise ValueError(f"Données insuffisantes pour {symbol} ({interval})")
+def fetch_h1_data(symbol: str) -> pd.DataFrame:
+    df = yf.download(symbol, interval="1h", period="60d", progress=False, auto_adjust=False)
+    if df.empty or len(df) < 120:
+        raise ValueError(f"Données H1 insuffisantes pour {symbol}")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     else:
         df.index = df.index.tz_convert("UTC")
-    return df
+    return df.dropna(subset=["Open", "High", "Low", "Close"])
 
 
 def compute_rsi(series: pd.Series, length: int = 14) -> pd.Series:
@@ -74,28 +58,41 @@ def compute_atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
     return tr.ewm(alpha=1 / length, adjust=False).mean()
 
 
-def compute_daily_vwap(df: pd.DataFrame) -> pd.Series:
-    hlc3 = (df["High"] + df["Low"] + df["Close"]) / 3.0
-    vol = df["Volume"].where(df["Volume"] > 0, 1.0)
-    day_group = df.index.date
-    cum_pv = (hlc3 * vol).groupby(day_group).cumsum()
-    cum_v = vol.groupby(day_group).cumsum()
-    return cum_pv / cum_v
+def detect_rsi_divergence(df_closed: pd.DataFrame, lookback: int = 35) -> str | None:
+    sub = df_closed.tail(lookback).reset_index(drop=True)
+    n = len(sub)
+    if n < 15:
+        return None
+
+    lows = sub["Low"].values
+    highs = sub["High"].values
+    rsis = sub["rsi"].values
+
+    pivot_lows = []
+    pivot_highs = []
+
+    for i in range(2, n - 2):
+        if lows[i] == np.min(lows[i - 2 : i + 3]):
+            pivot_lows.append(i)
+        if highs[i] == np.max(highs[i - 2 : i + 3]):
+            pivot_highs.append(i)
+
+    # Divergence Haussière : prix plus bas, RSI plus haut (contexte survente < 40)
+    if len(pivot_lows) >= 2:
+        p1, p2 = pivot_lows[-2], pivot_lows[-1]
+        if (n - 1 - p2) <= 5 and lows[p2] < lows[p1] and rsis[p2] > rsis[p1] and rsis[p1] < 40:
+            return "BULL"
+
+    # Divergence Baissière : prix plus haut, RSI plus bas (contexte surachat > 60)
+    if len(pivot_highs) >= 2:
+        p1, p2 = pivot_highs[-2], pivot_highs[-1]
+        if (n - 1 - p2) <= 5 and highs[p2] > highs[p1] and rsis[p2] < rsis[p1] and rsis[p1] > 60:
+            return "BEAR"
+
+    return None
 
 
-def format_price(symbol: str, price: float) -> str:
-    if "BTC" in symbol:
-        return f"{price:.2f}"
-    if "JPY" in symbol:
-        return f"{price:.3f}"
-    return f"{price:.5f}"
-
-
-def clean_name(symbol: str) -> str:
-    return symbol.replace("=X", "")
-
-
-def send_ntfy(title: str, message: str, priority: str = "high", tags: str = "chart_with_upwards_trend") -> None:
+def send_ntfy(title: str, message: str, priority: str = "high", tags: str = "dart") -> None:
     if not NTFY_TOPIC:
         raise ValueError("La variable d'environnement NTFY_TOPIC est manquante.")
     url = f"{NTFY_SERVER.rstrip('/')}/{NTFY_TOPIC}"
@@ -112,181 +109,176 @@ def send_ntfy(title: str, message: str, priority: str = "high", tags: str = "cha
     resp.raise_for_status()
 
 
-def analyze_symbol(symbol: str) -> dict | None:
-    # 1. Tendance 1H sur la dernière bougie 1H clôturée (iloc[-2])
-    df_htf = fetch_data(symbol, HTF_TF, period="30d")
-    df_htf["ema_fast"] = df_htf["Close"].ewm(span=EMA_FAST, adjust=False).mean()
-    df_htf["ema_slow"] = df_htf["Close"].ewm(span=EMA_SLOW, adjust=False).mean()
+def build_signal(meta: dict, side: str, setup_type: str, bar: pd.Series, bar_time: str, note: str = "") -> dict:
+    is_buy = side == "ACHAT"
+    entry = float(bar["Close"])
+    if is_buy:
+        sl = float(min(bar["Low"], entry - bar["atr"] * ATR_MULT_SL))
+        tp = float(entry + (entry - sl) * RR_RATIO)
+        tags = "green_circle,dart"
+    else:
+        sl = float(max(bar["High"], entry + bar["atr"] * ATR_MULT_SL))
+        tp = float(entry - (sl - entry) * RR_RATIO)
+        tags = "red_circle,dart"
 
-    htf_bar = df_htf.iloc[-2]
-    htf_bull = (htf_bar["Close"] > htf_bar["ema_fast"]) and (htf_bar["ema_fast"] > htf_bar["ema_slow"])
-    htf_bear = (htf_bar["Close"] < htf_bar["ema_fast"]) and (htf_bar["ema_fast"] < htf_bar["ema_slow"])
+    sl_dist = abs(entry - sl)
+    tp_dist = abs(tp - entry)
+    sl_pips = sl_dist / meta["pip_size"]
+    tp_pips = tp_dist / meta["pip_size"]
+    tp_pct = (tp_dist / entry) * 100.0
 
-    if not htf_bull and not htf_bear:
-        print(f"[{clean_name(symbol)}] Neutre en 1H — ignoré.")
-        return None
-
-    # 2. Unité d'exécution sur la dernière bougie clôturée (iloc[-2])
-    df = fetch_data(symbol, EXEC_TF, period="5d")
-    df["vwap"] = compute_daily_vwap(df)
-    df["ema_fast"] = df["Close"].ewm(span=EMA_FAST, adjust=False).mean()
-    df["ema_slow"] = df["Close"].ewm(span=EMA_SLOW, adjust=False).mean()
-    df["rsi"] = compute_rsi(df["Close"], 14)
-    df["atr"] = compute_atr(df, ATR_LEN)
-    df["vol_avg"] = df["Volume"].rolling(VOL_LEN).mean()
-
-    bar = df.iloc[-2]
-    prev_bar = df.iloc[-3]
-
-    has_volume_data = df["Volume"].tail(VOL_LEN).sum() > 0
-    vol_spike = (bar["Volume"] > bar["vol_avg"] * VOL_MULT) if has_volume_data else True
-
-    body = max(abs(bar["Close"] - bar["Open"]), 1e-9)
-    lower_wick = min(bar["Open"], bar["Close"]) - bar["Low"]
-    upper_wick = bar["High"] - max(bar["Open"], bar["Close"])
-
-    bull_rejection = (bar["Close"] > bar["Open"]) and (lower_wick >= body * 0.6 or bar["Close"] > prev_bar["High"])
-    bear_rejection = (bar["Close"] < bar["Open"]) and (upper_wick >= body * 0.6 or bar["Close"] < prev_bar["Low"])
-
-    bull_signal = (
-        htf_bull
-        and bar["Close"] > bar["vwap"]
-        and bar["ema_fast"] > bar["ema_slow"]
-        and vol_spike
-        and bull_rejection
-        and (45 < bar["rsi"] < 70)
-    )
-
-    bear_signal = (
-        htf_bear
-        and bar["Close"] < bar["vwap"]
-        and bar["ema_fast"] < bar["ema_slow"]
-        and vol_spike
-        and bear_rejection
-        and (30 < bar["rsi"] < 55)
-    )
-
-    bar_time = df.index[-2].strftime("%Y-%m-%d %H:%M UTC")
-    label = clean_name(symbol)
-    print(f"[{label} | {bar_time}] Close={format_price(symbol, bar['Close'])} | Buy={bull_signal} | Sell={bear_signal}")
-
-    if not bull_signal and not bear_signal:
-        return None
-
-    returns = df["Close"].iloc[:-1].pct_change().tail(CORR_LOOKBACK).dropna()
-
-    if bull_signal:
-        sl = min(bar["Low"], bar["Close"] - bar["atr"] * ATR_MULT)
-        tp = bar["Close"] + (bar["Close"] - sl) * RR_RATIO
-        wick_ratio = lower_wick / body
-        score = wick_ratio + (bar["rsi"] - 45) / 25.0
-        return {
-            "symbol": symbol,
-            "label": label,
-            "direction": 1,
-            "side": "ACHAT",
-            "price": bar["Close"],
-            "sl": sl,
-            "tp": tp,
-            "bar_time": bar_time,
-            "score": float(score),
-            "returns": returns,
-        }
-
-    sl = max(bar["High"], bar["Close"] + bar["atr"] * ATR_MULT)
-    tp = bar["Close"] - (sl - bar["Close"]) * RR_RATIO
-    wick_ratio = upper_wick / body
-    score = wick_ratio + (55 - bar["rsi"]) / 25.0
     return {
-        "symbol": symbol,
-        "label": label,
-        "direction": -1,
-        "side": "VENTE",
-        "price": bar["Close"],
+        "name": meta["name"],
+        "side": side,
+        "setup_type": setup_type,
+        "tags": tags,
+        "price": entry,
         "sl": sl,
         "tp": tp,
+        "sl_pips": sl_pips,
+        "tp_pips": tp_pips,
+        "tp_pct": tp_pct,
+        "unit": meta["unit"],
+        "decimals": meta["decimals"],
         "bar_time": bar_time,
-        "score": float(score),
-        "returns": returns,
+        "rsi": float(bar["rsi"]),
+        "note": note,
     }
 
 
-def filter_correlated_signals(signals: list[dict], threshold: float = CORR_THRESHOLD) -> list[dict]:
-    if len(signals) <= 1:
-        for s in signals:
-            s["suppressed"] = []
-        return signals
+def analyze_asset(symbol: str, meta: dict) -> dict | None:
+    df_h1 = fetch_h1_data(symbol)
 
-    ranked = sorted(signals, key=lambda x: x["score"], reverse=True)
-    accepted = []
+    # 1. Tendance de fond 4H (bougie 4H clôturée)
+    df_h4 = df_h1.resample("4h").agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+    }).dropna()
+    df_h4["ema_fast"] = df_h4["Close"].ewm(span=EMA_FAST, adjust=False).mean()
+    df_h4["ema_slow"] = df_h4["Close"].ewm(span=EMA_SLOW, adjust=False).mean()
 
-    for cand in ranked:
-        is_correlated = False
-        for kept in accepted:
-            aligned = pd.concat([cand["returns"], kept["returns"]], axis=1, join="inner").dropna()
-            if len(aligned) >= 20:
-                corr = aligned.iloc[:, 0].corr(aligned.iloc[:, 1])
-                effective_corr = corr * cand["direction"] * kept["direction"]
-                if pd.notna(effective_corr) and effective_corr >= threshold:
-                    kept["suppressed"].append(f"{cand['label']} ({cand['side']}, corr={effective_corr:.2f})")
-                    print(f"[FILTRE CORRÉLATION] {cand['label']} ignoré car corrélé à {kept['label']} (eff={effective_corr:.2f})")
-                    is_correlated = True
-                    break
+    h4_bar = df_h4.iloc[-2]
+    h4_bull = (h4_bar["Close"] > h4_bar["ema_fast"]) and (h4_bar["ema_fast"] > h4_bar["ema_slow"])
+    h4_bear = (h4_bar["Close"] < h4_bar["ema_fast"]) and (h4_bar["ema_fast"] < h4_bar["ema_slow"])
 
-        if not is_correlated:
-            cand["suppressed"] = []
-            accepted.append(cand)
+    # 2. Indicateurs H1 (EMA, RSI, ATR, Bollinger + Keltner pour Squeeze)
+    df_h1["ema_fast"] = df_h1["Close"].ewm(span=EMA_FAST, adjust=False).mean()
+    df_h1["ema_slow"] = df_h1["Close"].ewm(span=EMA_SLOW, adjust=False).mean()
+    df_h1["rsi"] = compute_rsi(df_h1["Close"], 14)
+    df_h1["atr"] = compute_atr(df_h1, ATR_LEN)
 
-    return accepted
+    bb_mid = df_h1["Close"].rolling(20).mean()
+    bb_std = df_h1["Close"].rolling(20).std()
+    df_h1["bb_upper"] = bb_mid + 2.0 * bb_std
+    df_h1["bb_lower"] = bb_mid - 2.0 * bb_std
+
+    kc_mid = df_h1["ema_fast"]
+    df_h1["kc_upper"] = kc_mid + 1.5 * df_h1["atr"]
+    df_h1["kc_lower"] = kc_mid - 1.5 * df_h1["atr"]
+    df_h1["in_squeeze"] = (df_h1["bb_upper"] < df_h1["kc_upper"]) & (df_h1["bb_lower"] > df_h1["kc_lower"])
+
+    # Bougies clôturées uniquement
+    df_closed = df_h1.iloc[:-1]
+    bar = df_closed.iloc[-1]
+    prev_bar = df_closed.iloc[-2]
+    bar_time = df_closed.index[-1].strftime("%Y-%m-%d %H:%M UTC")
+    bar_range = max(bar["High"] - bar["Low"], 1e-9)
+
+    valid_size = bar_range >= (bar["atr"] * MIN_CANDLE_ATR)
+    bull_confirm = (bar["Close"] > bar["Open"]) and ((bar["Close"] - bar["Low"]) / bar_range >= 0.60)
+    bear_confirm = (bar["Close"] < bar["Open"]) and ((bar["High"] - bar["Close"]) / bar_range >= 0.60)
+
+    # Détection Divergence RSI H1
+    rsi_div = detect_rsi_divergence(df_closed)
+
+    # --- MOTEUR 1 : CONTINUATION SNIPER (H4 + Pullback EMA20 H1) ---
+    bull_pullback = min(bar["Low"], prev_bar["Low"]) <= max(bar["ema_fast"], prev_bar["ema_fast"])
+    bear_pullback = max(bar["High"], prev_bar["High"]) >= min(bar["ema_fast"], prev_bar["ema_fast"])
+
+    cont_buy = (
+        h4_bull and bar["ema_fast"] > bar["ema_slow"] and bar["Close"] > bar["ema_fast"]
+        and bull_pullback and bull_confirm and valid_size and (48 < bar["rsi"] < 68)
+    )
+    cont_sell = (
+        h4_bear and bar["ema_fast"] < bar["ema_slow"] and bar["Close"] < bar["ema_fast"]
+        and bear_pullback and bear_confirm and valid_size and (32 < bar["rsi"] < 52)
+    )
+
+    # --- MOTEUR 2 : SQUEEZE / DÉBUT DE TENDANCE ---
+    was_squeezed = df_closed["in_squeeze"].iloc[-4:-1].all()
+    strong_impulse = bar_range >= (bar["atr"] * 1.0)
+    squeeze_buy = was_squeezed and (bar["Close"] > bar["bb_upper"]) and bull_confirm and strong_impulse
+    squeeze_sell = was_squeezed and (bar["Close"] < bar["bb_lower"]) and bear_confirm and strong_impulse
+
+    # --- MOTEUR 3 : RETOURNEMENT PAR DIVERGENCE RSI ---
+    div_buy = (rsi_div == "BULL") and bull_confirm and valid_size
+    div_sell = (rsi_div == "BEAR") and bear_confirm and valid_size
+
+    dec = meta["decimals"]
+    print(
+        f"[{meta['name']} | {bar_time}] Close={bar['Close']:.{dec}f} | "
+        f"Cont=({cont_buy}/{cont_sell}) | Squeeze=({squeeze_buy}/{squeeze_sell}) | DivRSI={rsi_div}"
+    )
+
+    # Priorité d'envoi (1 seule alerte max par actif et par heure)
+    if cont_buy:
+        return build_signal(meta, "ACHAT", "CONTINUATION SNIPER (H4+H1)", bar, bar_time)
+    if cont_sell:
+        return build_signal(meta, "VENTE", "CONTINUATION SNIPER (H4+H1)", bar, bar_time)
+
+    if squeeze_buy:
+        note = "Bonus: Divergence RSI Haussiere detectee!" if rsi_div == "BULL" else ""
+        return build_signal(meta, "ACHAT", "SQUEEZE DEBUT DE TENDANCE", bar, bar_time, note)
+    if squeeze_sell:
+        note = "Bonus: Divergence RSI Baissiere detectee!" if rsi_div == "BEAR" else ""
+        return build_signal(meta, "VENTE", "SQUEEZE DEBUT DE TENDANCE", bar, bar_time, note)
+
+    if div_buy:
+        return build_signal(meta, "ACHAT", "DIVERGENCE RSI HAUSSIERE", bar, bar_time, "Attention: Setup contre-tendance, verifier structure.")
+    if div_sell:
+        return build_signal(meta, "VENTE", "DIVERGENCE RSI BAISSIERE", bar, bar_time, "Attention: Setup contre-tendance, verifier structure.")
+
+    return None
 
 
 def run_sentinel() -> None:
     now_utc = pd.Timestamp.now(tz="UTC")
     is_weekday = now_utc.weekday() < 5
-    in_forex_session = is_weekday and (SESSION_START_GMT <= now_utc.hour < SESSION_END_GMT)
+    in_market_session = is_weekday and (SESSION_START_GMT <= now_utc.hour < SESSION_END_GMT)
 
-    symbols_to_scan = []
-    if in_forex_session:
-        symbols_to_scan.extend(FOREX_MAJORS)
-        symbols_to_scan.extend(FOREX_CROSSES)
-    else:
-        print(f"Forex hors session ({now_utc.strftime('%a %H:%M')} UTC) — paires Forex ignorées.")
+    for symbol, meta in ASSETS.items():
+        if not meta["24_7"] and not in_market_session:
+            print(f"[{meta['name']}] Hors session ({now_utc.strftime('%a %H:%M')} UTC) — ignoré.")
+            continue
 
-    if SCAN_BTC_24_7 or in_forex_session:
-        symbols_to_scan.extend(CRYPTO_SYMBOLS)
-
-    if not symbols_to_scan:
-        print("Aucun actif à scanner sur ce créneau.")
-        return
-
-    raw_signals = []
-    for symbol in symbols_to_scan:
         try:
-            sig = analyze_symbol(symbol)
+            sig = analyze_asset(symbol, meta)
             if sig is not None:
-                raw_signals.append(sig)
+                d = sig["decimals"]
+                u = sig["unit"]
+                msg = (
+                    f"{sig['side']} {sig['name']}\n"
+                    f"Type: {sig['setup_type']}\n"
+                    f"Bougie H1: {sig['bar_time']}\n"
+                    f"---------------------------\n"
+                    f"Entree: {sig['price']:.{d}f}\n"
+                    f"Stop Loss (SL): {sig['sl']:.{d}f} (-{sig['sl_pips']:.1f} {u})\n"
+                    f"Take Profit (TP): {sig['tp']:.{d}f} (+{sig['tp_pips']:.1f} {u})\n"
+                    f"Gain potentiel: +{sig['tp_pips']:.1f} {u} (+{sig['tp_pct']:.2f}% | Ratio 1:{RR_RATIO:g})\n"
+                    f"---------------------------\n"
+                    f"RSI H1: {sig['rsi']:.1f}\n"
+                )
+                if sig["note"]:
+                    msg += f"{sig['note']}\n"
+                msg += "Action: Verifier Check-list (Annonces + 1-2% risque)."
+
+                send_ntfy(f"APEX V2 {sig['side']} {sig['name']}", msg, priority="high", tags=sig["tags"])
         except Exception as exc:
-            print(f"[ERREUR] {symbol}: {exc}")
-        time.sleep(0.4)
+            print(f"[ERREUR] {meta['name']} ({symbol}): {exc}")
 
-    final_signals = filter_correlated_signals(raw_signals)
-
-    for sig in final_signals:
-        trend_txt = "Haussiere" if sig["direction"] == 1 else "Baissiere"
-        tags = "green_circle,chart_with_upwards_trend" if sig["direction"] == 1 else "red_circle,chart_with_downwards_trend"
-
-        msg = (
-            f"{sig['side']} {sig['label']} ({EXEC_TF} | Tendance 1H {trend_txt})\n"
-            f"Bougie: {sig['bar_time']}\n"
-            f"Prix: {format_price(sig['symbol'], sig['price'])}\n"
-            f"SL suggere: {format_price(sig['symbol'], sig['sl'])}\n"
-            f"TP ({RR_RATIO}R): {format_price(sig['symbol'], sig['tp'])}\n"
-        )
-        if sig["suppressed"]:
-            msg += f"Paires correlees filtrees: {', '.join(sig['suppressed'])}\n"
-        msg += "Action: Verifier Check-list + Lots."
-
-        send_ntfy(f"APEX {sig['side']} {sig['label']}", msg, priority="high", tags=tags)
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":
