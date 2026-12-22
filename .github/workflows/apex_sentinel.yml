@@ -1,9 +1,9 @@
-name: APEX FX & BTC Sentinel
+name: APEX V2 Sniper (H1)
 
 on:
   schedule:
-    # Toutes les 15 min, 7j/7 (décalé de 2 min pour attendre la clôture)
-    - cron: "2,17,32,47 * * * *"
+    # 1 fois par heure (à :02) après clôture de la bougie H1
+    - cron: "2 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -24,8 +24,4 @@ jobs:
       - name: Run Sentinel
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC_APEX }}
-          EXEC_TF: "15m"
-          SCAN_BTC_24_7: "true"
-          CORR_THRESHOLD: "0.75"
-          CORR_LOOKBACK: "48"
         run: python apex_sentinel/sentinel.py
